@@ -1,2 +1,24 @@
+# Python environment
+venv/
+.env
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDEs
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Project specific
+nltk_data/
+data/squad_multitask/dummy/
+data/squad_multitask/dataset_infos.json
+data/squad_multitask/*.lock
 *.pt
-__pycache__
+*.bin
+*.out
+*.log

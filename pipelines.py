@@ -1,8 +1,18 @@
 import itertools
 import logging
-from typing import Optional, Dict, Union
+import random
+from typing import Optional, Dict, Union, List
 
 from nltk import sent_tokenize
+from nltk.corpus import wordnet as wn
+import os
+import nltk
+import re
+
+# Ensure custom nltk_data path is included for WordNet lookups
+nltk_data_path = os.path.join(os.getcwd(), 'nltk_data')
+if nltk_data_path not in nltk.data.path:
+    nltk.data.path.append(nltk_data_path)
 
 import torch
 from transformers import(
@@ -52,20 +62,74 @@ class QGPipeline:
         flat_answers = list(itertools.chain(*answers))
         
         if len(flat_answers) == 0:
+          print("DEBUG: No flat answers found")
           return []
 
-        if self.qg_format == "prepend":
-            qg_examples = self._prepare_inputs_for_qg_from_answers_prepend(inputs, answers)
-        else:
-            qg_examples = self._prepare_inputs_for_qg_from_answers_hl(sents, answers)
+        qg_examples = self._prepare_inputs_for_qg_from_answers_hl(sents, answers)
         
         qg_inputs = [example['source_text'] for example in qg_examples]
+        if len(qg_inputs) == 0:
+            return []
+            
         questions = self._generate_questions(qg_inputs)
-        output = [{'answer': example['answer'], 'question': que} for example, que in zip(qg_examples, questions)]
+        output = []
+        
+        all_answers = [ans for sublist in answers for ans in sublist]
+        
+        for example, que in zip(qg_examples, questions):
+            answer = example['answer']
+            distractors = self._get_distractors(answer, all_answers)
+            output.append({
+                'answer': answer, 
+                'question': que,
+                'distractors': distractors
+            })
         return output
+    
+    def _get_distractors(self, answer: str, context_answers: List[str], num_distractors: int = 3):
+        distractors = []
+        answer = answer.lower()
+        
+        # 1. Try WordNet
+        synsets = wn.synsets(answer.replace(" ", "_"))
+        if synsets:
+            synset = synsets[0]
+            hypernyms = synset.hypernyms()
+            if hypernyms:
+                hypernym = hypernyms[0]
+                for hyponym in hypernym.hyponyms():
+                    name = hyponym.lemmas()[0].name().replace("_", " ")
+                    if name != answer and name not in distractors:
+                        distractors.append(name.capitalize())
+                    if len(distractors) >= num_distractors:
+                        break
+        
+        # 2. Fallback to context answers
+        if len(distractors) < num_distractors:
+            for alt in context_answers:
+                alt = alt.strip().capitalize()
+                if alt.lower() != answer and alt not in distractors:
+                    distractors.append(alt)
+                if len(distractors) >= num_distractors:
+                    break
+        
+        # 3. Final fallback: random filler if still not enough
+        fillers = ["None of the above", "All of the above", "Information not available", "Maybe", "Depends"]
+        while len(distractors) < num_distractors:
+            filler = random.choice(fillers)
+            if filler not in distractors:
+                distractors.append(filler)
+            else:
+                # Add a unique suffix if somehow we run out of fillers
+                distractors.append(f"{filler} {len(distractors)}")
+
+        random.shuffle(distractors)
+        return distractors[:num_distractors]
     
     def _generate_questions(self, inputs):
         inputs = self._tokenize(inputs, padding=True, truncation=True)
+        if inputs is None:
+            return []
         
         outs = self.model.generate(
             input_ids=inputs['input_ids'].to(self.device), 
@@ -79,8 +143,13 @@ class QGPipeline:
     
     def _extract_answers(self, context):
         sents, inputs = self._prepare_inputs_for_ans_extraction(context)
-        inputs = self._tokenize(inputs, padding=True, truncation=True)
+        print(f"DEBUG: Number of sentences: {len(sents)}")
+        inputs = self._tokenize(inputs, padding=True, truncation=True, tokenizer=self.ans_tokenizer)
+        if inputs is None:
+            print("DEBUG: Tokenized inputs is None")
+            return sents, []
 
+        print(f"DEBUG: Generating answers using {self.ans_model.__class__.__name__}")
         outs = self.ans_model.generate(
             input_ids=inputs['input_ids'].to(self.device), 
             attention_mask=inputs['attention_mask'].to(self.device), 
@@ -88,8 +157,15 @@ class QGPipeline:
         )
         
         dec = [self.ans_tokenizer.decode(ids, skip_special_tokens=False) for ids in outs]
-        answers = [item.split('<sep>') for item in dec]
-        answers = [i[:-1] for i in answers]
+        print(f"DEBUG: Decoded outputs: {dec}")
+        answers = []
+        for item in dec:
+            # Clean up special tokens and split by <sep>
+            item = item.replace('<pad>', '').replace('</s>', '').strip()
+            parts = item.split('<sep>')
+            answers.append([p.strip() for p in parts if p.strip()])
+            
+        print(f"DEBUG: Extracted answers: {answers}")
         
         return sents, answers
     
@@ -98,15 +174,21 @@ class QGPipeline:
         padding=True,
         truncation=True,
         add_special_tokens=True,
-        max_length=512
+        max_length=512,
+        tokenizer=None
     ):
-        inputs = self.tokenizer.batch_encode_plus(
+        if len(inputs) == 0:
+            return None
+        
+        if tokenizer is None:
+            tokenizer = self.tokenizer
+
+        inputs = tokenizer(
             inputs, 
             max_length=max_length,
             add_special_tokens=add_special_tokens,
             truncation=truncation,
             padding="max_length" if padding else False,
-            pad_to_max_length=padding,
             return_tensors="pt"
         )
         return inputs
@@ -124,7 +206,8 @@ class QGPipeline:
                 source_text = source_text.strip()
             
             if self.model_type == "t5":
-                source_text = source_text + " </s>"
+                # source_text = source_text + " </s>"
+                pass
             inputs.append(source_text)
 
         return sents, inputs
@@ -139,31 +222,29 @@ class QGPipeline:
                 
                 answer_text = answer_text.strip()
                 
-                ans_start_idx = sent.index(answer_text)
+                try:
+                    ans_start_idx = sent.index(answer_text)
+                except ValueError:
+                    # try case insensitive match
+                    try:
+                        ans_start_idx = sent.lower().index(answer_text.lower())
+                    except ValueError:
+                        # if still not found, skip this answer
+                        continue
                 
-                sent = f"{sent[:ans_start_idx]} <hl> {answer_text} <hl> {sent[ans_start_idx + len(answer_text): ]}"
+                sent = f"{sent[:ans_start_idx]} <hl> {sent[ans_start_idx:ans_start_idx + len(answer_text)]} <hl> {sent[ans_start_idx + len(answer_text): ]}"
                 sents_copy[i] = sent
                 
                 source_text = " ".join(sents_copy)
                 source_text = f"generate question: {source_text}" 
                 if self.model_type == "t5":
-                    source_text = source_text + " </s>"
+                    # source_text = source_text + " </s>"
+                    pass
                 
                 inputs.append({"answer": answer_text, "source_text": source_text})
         
         return inputs
     
-    def _prepare_inputs_for_qg_from_answers_prepend(self, context, answers):
-        flat_answers = list(itertools.chain(*answers))
-        examples = []
-        for answer in flat_answers:
-            source_text = f"answer: {answer} context: {context}"
-            if self.model_type == "t5":
-                source_text = source_text + " </s>"
-            
-            examples.append({"answer": answer, "source_text": source_text})
-        return examples
-
     
 class MultiTaskQAQGPipeline(QGPipeline):
     def __init__(self, **kwargs):
@@ -180,7 +261,8 @@ class MultiTaskQAQGPipeline(QGPipeline):
     def _prepare_inputs_for_qa(self, question, context):
         source_text = f"question: {question}  context: {context}"
         if self.model_type == "t5":
-            source_text = source_text + " </s>"
+            # source_text = source_text + " </s>"
+            pass
         return  source_text
     
     def _extract_answer(self, question, context):
@@ -190,10 +272,34 @@ class MultiTaskQAQGPipeline(QGPipeline):
         outs = self.model.generate(
             input_ids=inputs['input_ids'].to(self.device), 
             attention_mask=inputs['attention_mask'].to(self.device), 
-            max_length=16,
+            max_length=64,
+            num_beams=4,
+            early_stopping=True
         )
 
-        answer = self.tokenizer.decode(outs[0], skip_special_tokens=True)
+        answer = self.tokenizer.decode(outs[0], skip_special_tokens=True).strip()
+        
+        # Stop words to ignore during overlap check
+        stop_words = {"who", "is", "what", "was", "where", "how", "the", "a", "an", "of", "in", "on", "to", "for", "with", "at", "by", "this", "that", "it", "they", "he", "she"}
+        
+        # Normalize and tokenize question and context
+        q_words = [w for w in re.sub(r'[^a-z0-9 ]', '', question.lower()).split() if w not in stop_words]
+        c_words = set([w for w in re.sub(r'[^a-z0-9 ]', '', context.lower()).split() if w not in stop_words])
+        
+        # Heuristic 1: If there are NO meaningful keyword overlaps between question and context
+        if q_words and not any(w in c_words for w in q_words):
+            return "I'm sorry, but I couldn't find an answer to that in the provided text."
+        
+        # Heuristic 2: Hallucination check. If answer is just repeating the start of the context 
+        # but doesn't actually answer the specific keywords of the question.
+        context_start = re.sub(r'[^a-z0-9 ]', '', context.lower()[:200])
+        norm_answer = re.sub(r'[^a-z0-9 ]', '', answer.lower())
+        
+        if norm_answer in context_start and len(norm_answer) > 10:
+            # Check if answer contains any specific nouns/keywords from the question (besides stop words)
+            if not any(w in norm_answer for w in q_words):
+                return "I'm sorry, but I couldn't find an answer to that in the provided text."
+                
         return answer
 
 
@@ -228,6 +334,8 @@ class E2EQGPipeline:
     
     def __call__(self, context: str, **generate_kwargs):
         inputs = self._prepare_inputs_for_e2e_qg(context)
+        if inputs is None:
+            return []
 
         # TODO: when overrding default_generate_kwargs all other arguments need to be passsed
         # find a better way to do this
@@ -258,7 +366,8 @@ class E2EQGPipeline:
     def _prepare_inputs_for_e2e_qg(self, context):
         source_text = f"generate questions: {context}"
         if self.model_type == "t5":
-            source_text = source_text + " </s>"
+            # source_text = source_text + " </s>"
+            pass
         
         inputs = self._tokenize([source_text], padding=False)
         return inputs
@@ -269,15 +378,21 @@ class E2EQGPipeline:
         padding=True,
         truncation=True,
         add_special_tokens=True,
-        max_length=512
+        max_length=512,
+        tokenizer=None
     ):
-        inputs = self.tokenizer.batch_encode_plus(
+        if len(inputs) == 0:
+            return None
+        
+        if tokenizer is None:
+            tokenizer = self.tokenizer
+
+        inputs = tokenizer(
             inputs, 
             max_length=max_length,
             add_special_tokens=add_special_tokens,
             truncation=truncation,
             padding="max_length" if padding else False,
-            pad_to_max_length=padding,
             return_tensors="pt"
         )
         return inputs
