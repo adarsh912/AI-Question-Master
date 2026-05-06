@@ -40,7 +40,7 @@ def normalize_question(q):
     return re.sub(r'[^a-z0-9]', '', q.lower().strip())
 
 st.set_page_config(
-    page_title="AI Question Master",
+    page_title="Smart Question Master",
     page_icon="🤖",
     layout="wide"
 )
@@ -68,7 +68,7 @@ st.markdown("""
     </style>
     """, unsafe_allow_html=True)
 
-st.title("🤖 AI Question Master")
+st.title("Smart Question Master")
 st.markdown("---")
 
 # Initialize session state for MCQs
